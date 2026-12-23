@@ -40,11 +40,15 @@ jobs:
       - name: Install frontend dependencies
         run: bun install
 
+      - name: Build frontend
+        run: bun run build
+
       - name: Run Continuous VAD unit tests
+        working-directory: src-tauri
         shell: pwsh
         env:
           CL: /utf-8
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib audio_toolkit::audio::sink::tests
+        run: cargo test --release --lib audio_toolkit::audio::sink::tests
 
       - name: Build Windows x64 NSIS installer
         shell: pwsh
