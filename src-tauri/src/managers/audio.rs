@@ -1141,7 +1141,7 @@ impl AudioRecordingManager {
         binding_id: &str,
         vad_policy: VadPolicy,
     ) -> Result<RecordingReadiness, anyhow::Error> {
-        self.try_start_recording_inner(binding_id, vad_policy, None)
+        self.try_start_recording_inner(binding_id, vad_policy, None, None)
     }
 
     /// Starts a Continuous VAD recording session reusing the existing
@@ -1153,6 +1153,7 @@ impl AudioRecordingManager {
         silence_timeout_ms: u64,
         min_speech_ms: u64,
         utterance_tx: mpsc::Sender<Vec<f32>>,
+        last_activity_ms: Arc<AtomicU64>,
     ) -> Result<RecordingReadiness, anyhow::Error> {
         self.try_start_recording_inner(
             binding_id,
@@ -1161,6 +1162,7 @@ impl AudioRecordingManager {
                 min_speech_ms,
             },
             Some(utterance_tx),
+            Some(last_activity_ms),
         )
     }
 
@@ -1169,6 +1171,7 @@ impl AudioRecordingManager {
         binding_id: &str,
         vad_policy: VadPolicy,
         mut utterance_tx: Option<mpsc::Sender<Vec<f32>>>,
+        last_activity_ms: Option<Arc<AtomicU64>>,
     ) -> Result<RecordingReadiness, anyhow::Error> {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, RecordingState::Idle) {
@@ -1208,6 +1211,7 @@ impl AudioRecordingManager {
                     Arc::clone(&self.on_audio),
                     ready_tx,
                     tx,
+                    last_activity_ms.clone(),
                 ),
                 _ => CaptureSink::new(
                     self.lend_vad()?,

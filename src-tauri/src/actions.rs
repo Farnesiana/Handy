@@ -113,6 +113,16 @@ static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 /// True while the active recording session is running in Continuous VAD mode.
 static CONTINUOUS_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Automatically stop Continuous VAD if no speech is detected for 5 minutes.
+const CONTINUOUS_IDLE_AUTO_STOP_MS: u64 = 5 * 60 * 1000;
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
 struct FinishGuard(AppHandle, Arc<TranscriptionManager>);
@@ -574,6 +584,7 @@ impl ShortcutAction for TranscribeAction {
             let silence_timeout_ms = settings.continuous_vad_silence_timeout_ms.clamp(500, 3000);
             let min_speech_ms = settings.continuous_vad_min_speech_ms.clamp(100, 2000);
             let (utterance_tx, utterance_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+            let last_activity_ms = Arc::new(AtomicU64::new(current_epoch_ms()));
 
             show_listening_overlay(app);
 
@@ -582,6 +593,7 @@ impl ShortcutAction for TranscribeAction {
                 silence_timeout_ms,
                 min_speech_ms,
                 utterance_tx,
+                Arc::clone(&last_activity_ms),
             ) {
                 Ok(readiness) => {
                     CONTINUOUS_SESSION_ACTIVE.store(true, Ordering::SeqCst);
@@ -607,19 +619,56 @@ impl ShortcutAction for TranscribeAction {
                     });
 
                     // Dedicated FIFO consumer: processes segmented utterances in
-                    // order without ever blocking audio capture / buffering.
+                    // order without ever blocking audio capture / buffering, and
+                    // auto-stops the session after 5 minutes of no speech.
                     let ah = app.clone();
                     let rm_worker = Arc::clone(&rm);
                     let tm_worker = Arc::clone(&tm);
                     let hm_worker = Arc::clone(&app.state::<Arc<HistoryManager>>());
                     let post_process = self.post_process;
                     let cancel_generation = rm.cancel_generation();
+                    let binding_for_timeout = binding_id.clone();
 
                     std::thread::Builder::new()
                         .name("continuous-vad-worker".into())
                         .spawn(move || {
                             let _guard = FinishGuard(ah.clone(), Arc::clone(&tm_worker));
-                            while let Ok(samples) = utterance_rx.recv() {
+                            let mut auto_stop_requested = false;
+                            loop {
+                                let samples = match utterance_rx
+                                    .recv_timeout(Duration::from_secs(1))
+                                {
+                                    Ok(samples) => samples,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                        if rm_worker.was_cancelled_since(cancel_generation) {
+                                            break;
+                                        }
+                                        if !auto_stop_requested
+                                            && CONTINUOUS_SESSION_ACTIVE.load(Ordering::SeqCst)
+                                        {
+                                            let elapsed = current_epoch_ms().saturating_sub(
+                                                last_activity_ms.load(Ordering::Acquire),
+                                            );
+                                            if elapsed >= CONTINUOUS_IDLE_AUTO_STOP_MS {
+                                                auto_stop_requested = true;
+                                                log::info!(
+                                                    "Continuous VAD idle for {}s without speech; auto-stopping",
+                                                    elapsed / 1000
+                                                );
+                                                if let Some(coordinator) =
+                                                    ah.try_state::<TranscriptionCoordinator>()
+                                                {
+                                                    coordinator.send_external_input(
+                                                        &binding_for_timeout,
+                                                        "continuous-vad-idle-timeout",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                };
                                 if rm_worker.was_cancelled_since(cancel_generation) {
                                     break;
                                 }
@@ -722,6 +771,8 @@ impl ShortcutAction for TranscribeAction {
                                         error!("Continuous VAD transcription failed: {}", err);
                                     }
                                 }
+
+                                last_activity_ms.store(current_epoch_ms(), Ordering::Release);
 
                                 if rm_worker.is_recording()
                                     && CONTINUOUS_SESSION_ACTIVE.load(Ordering::SeqCst)

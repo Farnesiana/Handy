@@ -198,6 +198,7 @@ fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
 
     let (ready_tx, _ready_rx) = mpsc::channel();
     let (utt_tx, utt_rx) = mpsc::channel();
+    let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut sink = CaptureSink::new_continuous(
         capture_vad,
         1200,
@@ -206,17 +207,19 @@ fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
         Arc::new(|_| {}),
         ready_tx,
         utt_tx,
+        Some(Arc::clone(&last_activity)),
     );
 
     let silence = [0.0_f32; SILERO_FRAME];
     let speech1 = [0.5_f32; SILERO_FRAME];
     let speech2 = [0.8_f32; SILERO_FRAME];
 
-    // 1. Pure silence (2s) -> no utterances
+    // 1. Pure silence (2s) -> no utterances and last_activity stays 0
     for _ in 0..64 {
         sink.process_chunk(chunk(&silence, SILERO_FRAME));
     }
     assert!(utt_rx.try_recv().is_err());
+    assert_eq!(last_activity.load(std::sync::atomic::Ordering::Acquire), 0);
 
     // 2. Short noise burst (~160 ms = 5 frames < 400 ms min_speech) + 1.5s silence -> filtered out
     for _ in 0..5 {
@@ -231,6 +234,7 @@ fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
     for _ in 0..25 {
         sink.process_chunk(chunk(&speech1, SILERO_FRAME));
     }
+    assert!(last_activity.load(std::sync::atomic::Ordering::Acquire) > 0);
     for _ in 0..48 {
         sink.process_chunk(chunk(&silence, SILERO_FRAME));
     }

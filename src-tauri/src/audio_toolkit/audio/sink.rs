@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use handy_recorder::{AudioChunk, Sink};
 
@@ -95,11 +97,19 @@ const CONTINUOUS_KEEP_TAIL_MS: u64 = 200;
 
 struct ContinuousVadState {
     utterance_tx: mpsc::Sender<Vec<f32>>,
+    last_activity_ms: Option<Arc<AtomicU64>>,
     prefill_samples: usize,
     hangover_samples: usize,
     min_speech_samples: usize,
     keep_tail_samples: usize,
     in_utterance: bool,
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
@@ -169,6 +179,7 @@ impl CaptureSink {
         on_audio: AudioFrameCallback,
         ready: mpsc::Sender<()>,
         utterance_tx: mpsc::Sender<Vec<f32>>,
+        last_activity_ms: Option<Arc<AtomicU64>>,
     ) -> Self {
         let silence_timeout_ms = silence_timeout_ms.clamp(500, 3000);
         let min_speech_ms = min_speech_ms.clamp(100, 2000);
@@ -185,6 +196,7 @@ impl CaptureSink {
         let sample_rate = constants::WHISPER_SAMPLE_RATE as usize;
         let continuous = ContinuousVadState {
             utterance_tx,
+            last_activity_ms,
             prefill_samples: prefill_frames * frame_samples,
             hangover_samples: hangover_frames * frame_samples,
             min_speech_samples: (min_speech_ms as usize * sample_rate) / 1000,
@@ -300,6 +312,9 @@ impl Sink for CaptureSink {
             {
                 VadFrame::Speech(frame) => {
                     cont.in_utterance = true;
+                    if let Some(ts) = &cont.last_activity_ms {
+                        ts.store(current_epoch_ms(), Ordering::Release);
+                    }
                     self.samples.extend_from_slice(frame);
                 }
                 VadFrame::Noise => {

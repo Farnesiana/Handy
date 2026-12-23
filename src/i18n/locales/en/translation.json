@@ -394,7 +394,7 @@
           "hold_or_toggle": "Hold to record or tap to toggle",
           "push_to_talk": "Records while you hold the shortcut",
           "toggle": "Tap the shortcut to start recording, tap again to stop",
-          "continuous_vad": "Tap to start continuous listening and auto-transcribe on pauses; tap again to stop"
+          "continuous_vad": "Tap to listen, auto-transcribe on pauses"
         }
       },
       "continuousVad": {

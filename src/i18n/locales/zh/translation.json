@@ -394,7 +394,7 @@
           "hold_or_toggle": "按住录音，或轻按切换",
           "push_to_talk": "按住快捷键期间录音",
           "toggle": "轻按快捷键开始录音，再次轻按停止",
-          "continuous_vad": "轻按开启连续监听，说话停顿后自动切段转录上屏，再次轻按关闭"
+          "continuous_vad": "轻按开启，停顿自动转录，再按关闭"
         }
       },
       "continuousVad": {
