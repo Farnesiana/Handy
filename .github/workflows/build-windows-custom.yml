@@ -1,0 +1,64 @@
+name: "Build Windows Custom"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/continuous-vad
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Enable long paths (Windows)
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: windows-x64-custom-vad-v1
+
+      - name: Install Vulkan SDK (Windows x64)
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      - name: Install frontend dependencies
+        run: bun install
+
+      - name: Run Continuous VAD unit tests
+        shell: pwsh
+        env:
+          CL: /utf-8
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib audio_toolkit::audio::sink::tests
+
+      - name: Build Windows x64 NSIS installer
+        shell: pwsh
+        env:
+          CL: /utf-8
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP "tauri-nosign.json"
+          '{"bundle":{"createUpdaterArtifacts":false,"windows":{"signCommand":null}}}' | Set-Content -Path $cfg -Encoding utf8NoBOM
+          bun run tauri build --bundles nsis --config $cfg
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Handy-windows-x64-custom-vad
+          path: src-tauri/target/release/bundle/nsis/*_x64-setup.exe
+          retention-days: 30
+          if-no-files-found: error
