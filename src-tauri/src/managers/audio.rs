@@ -1141,6 +1141,35 @@ impl AudioRecordingManager {
         binding_id: &str,
         vad_policy: VadPolicy,
     ) -> Result<RecordingReadiness, anyhow::Error> {
+        self.try_start_recording_inner(binding_id, vad_policy, None)
+    }
+
+    /// Starts a Continuous VAD recording session reusing the existing
+    /// microphone stream and VAD detector, emitting segmented utterances on
+    /// `utterance_tx` without blocking capture.
+    pub fn try_start_continuous_recording(
+        &self,
+        binding_id: &str,
+        silence_timeout_ms: u64,
+        min_speech_ms: u64,
+        utterance_tx: mpsc::Sender<Vec<f32>>,
+    ) -> Result<RecordingReadiness, anyhow::Error> {
+        self.try_start_recording_inner(
+            binding_id,
+            VadPolicy::Continuous {
+                silence_timeout_ms,
+                min_speech_ms,
+            },
+            Some(utterance_tx),
+        )
+    }
+
+    fn try_start_recording_inner(
+        &self,
+        binding_id: &str,
+        vad_policy: VadPolicy,
+        mut utterance_tx: Option<mpsc::Sender<Vec<f32>>>,
+    ) -> Result<RecordingReadiness, anyhow::Error> {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, RecordingState::Idle) {
             return Err(anyhow::anyhow!("Already recording"));
@@ -1164,13 +1193,30 @@ impl AudioRecordingManager {
             }
 
             let (ready_tx, receiver) = mpsc::channel();
-            let sink = CaptureSink::new(
-                self.lend_vad()?,
-                vad_policy,
-                Arc::clone(&self.on_levels),
-                Arc::clone(&self.on_audio),
-                ready_tx,
-            );
+            let sink = match (vad_policy, utterance_tx.clone()) {
+                (
+                    VadPolicy::Continuous {
+                        silence_timeout_ms,
+                        min_speech_ms,
+                    },
+                    Some(tx),
+                ) => CaptureSink::new_continuous(
+                    self.lend_vad()?,
+                    silence_timeout_ms,
+                    min_speech_ms,
+                    Arc::clone(&self.on_levels),
+                    Arc::clone(&self.on_audio),
+                    ready_tx,
+                    tx,
+                ),
+                _ => CaptureSink::new(
+                    self.lend_vad()?,
+                    vad_policy,
+                    Arc::clone(&self.on_levels),
+                    Arc::clone(&self.on_audio),
+                    ready_tx,
+                ),
+            };
 
             let recorder = self.recorder.lock().unwrap();
             let Some(microphone) = recorder.as_ref() else {
@@ -1179,6 +1225,8 @@ impl AudioRecordingManager {
             };
             match microphone.recorder.start(sink) {
                 Ok(()) => {
+                    // Drop our local clone so the sink owns the only sender.
+                    utterance_tx.take();
                     let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
                     *self.is_recording.lock().unwrap() = true;
                     self.set_state(

@@ -10,7 +10,12 @@
     "secureInputWarning": "⚠ Shortcuts blocked by Secure Input",
     "language": "Language",
     "autoLanguage": "Auto",
-    "otherLanguages": "Other Languages"
+    "otherLanguages": "Other Languages",
+    "shortcutMode": "Shortcut Behavior",
+    "shortcutModeAuto": "Auto",
+    "shortcutModeHold": "Hold",
+    "shortcutModeToggle": "Toggle",
+    "shortcutModeContinuousVad": "Continuous VAD"
   },
   "sidebar": {
     "general": "General",
@@ -382,12 +387,26 @@
         "options": {
           "holdOrToggle": "Auto",
           "pushToTalk": "Hold",
-          "toggle": "Toggle"
+          "toggle": "Toggle",
+          "continuousVad": "Continuous VAD"
         },
         "descriptions": {
           "hold_or_toggle": "Hold to record or tap to toggle",
           "push_to_talk": "Records while you hold the shortcut",
-          "toggle": "Tap the shortcut to start recording, tap again to stop"
+          "toggle": "Tap the shortcut to start recording, tap again to stop",
+          "continuous_vad": "Tap to start continuous listening and auto-transcribe on pauses; tap again to stop"
+        }
+      },
+      "continuousVad": {
+        "title": "Continuous VAD Mode",
+        "description": "Tap the shortcut once to start listening and automatically segment and transcribe each sentence after a pause. Tap again to stop.",
+        "silenceTimeout": {
+          "title": "Silence Timeout",
+          "description": "How long of a pause ends the current sentence and sends it for transcription."
+        },
+        "minSpeech": {
+          "title": "Minimum Speech Duration",
+          "description": "Ignore brief sounds shorter than this duration (such as keystrokes or coughs)."
         }
       }
     },
@@ -982,6 +1001,7 @@
     }
   },
   "overlay": {
+    "listening": "Listening...",
     "transcribing": "Transcribing...",
     "processing": "Processing...",
     "loadingModel": "Loading model..."

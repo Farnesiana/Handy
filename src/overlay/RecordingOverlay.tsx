@@ -18,6 +18,7 @@ import { getLanguageDirection } from "@/lib/utils/rtl";
 
 type OverlayState =
   | "recording"
+  | "listening"
   | "streaming"
   | "transcribing"
   | "processing"
@@ -106,8 +107,12 @@ const RecordingOverlay: React.FC = () => {
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
         // them would overwrite that event and leave the overlay stuck arming.
-        if (overlayState === "recording" || overlayState === "streaming") {
-          setCaptureReady(false);
+        if (
+          overlayState === "recording" ||
+          overlayState === "listening" ||
+          overlayState === "streaming"
+        ) {
+          setCaptureReady(overlayState === "listening");
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
@@ -429,9 +434,10 @@ const RecordingOverlay: React.FC = () => {
     );
   }
 
-  // ---- Minimal overlay: exactly one row at a time — waveform (recording), or a
-  // spinner + label (transcribing / processing). Never both. The pill animates its
-  // width between them; the cancel button is in both rows so it stays put.
+  // ---- Minimal overlay: exactly one row at a time — waveform (recording /
+  // continuous listening), or a spinner + label (transcribing / processing).
+  // Never both. The pill animates its width between them; the cancel button is
+  // in both rows so it stays put.
   const working = state === "transcribing" || state === "processing";
   const workLabel =
     state === "processing" ? t("overlay.processing") : transcribingLabel;

@@ -5,7 +5,7 @@ use handy_recorder::{AudioChunk, Sink};
 use crate::audio_toolkit::{
     audio::AudioVisualiser,
     constants,
-    vad::{VadFrame, VoiceActivityDetector},
+    vad::{frames_for_duration_ms, VadFrame, VoiceActivityDetector, VAD_PREFILL_MS},
 };
 
 /// How 16 kHz mono frames should be filtered for one recording session.
@@ -17,6 +17,13 @@ pub enum VadPolicy {
     Offline,
     /// VAD profile with a longer post-speech tail for streaming-capable models.
     Streaming,
+    /// Continuous VAD mode: stays listening across pauses, automatically
+    /// cutting each utterance after `silence_timeout_ms` of silence and
+    /// discarding bursts shorter than `min_speech_ms`.
+    Continuous {
+        silence_timeout_ms: u64,
+        min_speech_ms: u64,
+    },
 }
 
 /// A single VAD engine plus the two hangover-tail lengths its smoothing wrapper
@@ -56,6 +63,9 @@ impl CaptureVad {
     fn hangover_for(&self, policy: VadPolicy) -> usize {
         match policy {
             VadPolicy::Streaming => self.streaming_hangover_frames,
+            VadPolicy::Continuous {
+                silence_timeout_ms, ..
+            } => frames_for_duration_ms(silence_timeout_ms, self.detector.frame_samples()),
             VadPolicy::Offline | VadPolicy::Disabled => self.offline_hangover_frames,
         }
     }
@@ -78,6 +88,20 @@ pub struct CapturedAudio {
     pub vad: CaptureVad,
 }
 
+/// Trailing silence (ms) kept at the end of a cut continuous-VAD utterance so
+/// ASR models don't clip the final syllable while avoiding decoding seconds of
+/// silence.
+const CONTINUOUS_KEEP_TAIL_MS: u64 = 200;
+
+struct ContinuousVadState {
+    utterance_tx: mpsc::Sender<Vec<f32>>,
+    prefill_samples: usize,
+    hangover_samples: usize,
+    min_speech_samples: usize,
+    keep_tail_samples: usize,
+    in_utterance: bool,
+}
+
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
 /// the recorder's delivery thread, never the real-time audio thread, so it
 /// can run VAD inline. Chunks are exactly one VAD frame long.
@@ -92,6 +116,7 @@ pub struct CaptureSink {
     ready: Option<mpsc::Sender<()>>,
     samples: Vec<f32>,
     heard_sound: bool,
+    continuous: Option<ContinuousVadState>,
 }
 
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
@@ -128,6 +153,61 @@ impl CaptureSink {
             ready: Some(ready),
             samples: Vec::new(),
             heard_sound: false,
+            continuous: None,
+        }
+    }
+
+    /// A sink for Continuous VAD mode: reuses the same microphone stream and
+    /// `SmoothedVad` (with its 450 ms pre-roll ring buffer), automatically
+    /// cutting utterances once silence exceeds `silence_timeout_ms` and
+    /// discarding bursts shorter than `min_speech_ms`.
+    pub fn new_continuous(
+        mut vad: CaptureVad,
+        silence_timeout_ms: u64,
+        min_speech_ms: u64,
+        on_levels: LevelCallback,
+        on_audio: AudioFrameCallback,
+        ready: mpsc::Sender<()>,
+        utterance_tx: mpsc::Sender<Vec<f32>>,
+    ) -> Self {
+        let silence_timeout_ms = silence_timeout_ms.clamp(500, 3000);
+        let min_speech_ms = min_speech_ms.clamp(100, 2000);
+        let policy = VadPolicy::Continuous {
+            silence_timeout_ms,
+            min_speech_ms,
+        };
+        let frame_samples = vad.frame_samples();
+        let hangover_frames = vad.hangover_for(policy);
+        let prefill_frames = frames_for_duration_ms(VAD_PREFILL_MS, frame_samples);
+        vad.detector.set_hangover_frames(hangover_frames);
+        vad.detector.reset();
+
+        let sample_rate = constants::WHISPER_SAMPLE_RATE as usize;
+        let continuous = ContinuousVadState {
+            utterance_tx,
+            prefill_samples: prefill_frames * frame_samples,
+            hangover_samples: hangover_frames * frame_samples,
+            min_speech_samples: (min_speech_ms as usize * sample_rate) / 1000,
+            keep_tail_samples: (CONTINUOUS_KEEP_TAIL_MS as usize * sample_rate) / 1000,
+            in_utterance: false,
+        };
+
+        Self {
+            vad,
+            policy,
+            visualizer: AudioVisualiser::new(
+                constants::WHISPER_SAMPLE_RATE,
+                VISUALIZER_WINDOW,
+                VISUALIZER_BUCKETS,
+                400.0,
+                4000.0,
+            ),
+            on_levels,
+            on_audio,
+            ready: Some(ready),
+            samples: Vec::new(),
+            heard_sound: false,
+            continuous: Some(continuous),
         }
     }
 
@@ -138,7 +218,26 @@ impl CaptureSink {
 
     /// Hands back the recording and the detector. Logs what VAD still held
     /// back when the recording stopped.
-    pub fn finish(self) -> CapturedAudio {
+    pub fn finish(mut self) -> CapturedAudio {
+        // In Continuous VAD mode, flush any in-progress utterance that already
+        // meets `min_speech_samples` before dropping `utterance_tx` so the FIFO
+        // worker transcribes the final sentence cleanly.
+        if let Some(cont) = self.continuous.take() {
+            if cont.in_utterance && !self.samples.is_empty() {
+                let effective_speech = self.samples.len().saturating_sub(cont.prefill_samples);
+                if effective_speech >= cont.min_speech_samples {
+                    let mut seg = std::mem::take(&mut self.samples);
+                    let sr = constants::WHISPER_SAMPLE_RATE as usize;
+                    if seg.len() < sr {
+                        seg.resize(sr * 5 / 4, 0.0);
+                    }
+                    let _ = cont.utterance_tx.send(seg);
+                } else {
+                    self.samples.clear();
+                }
+            }
+        }
+
         // Diagnostic for audio still withheld when capture stopped; it is not
         // conclusive in either direction.
         if self.policy != VadPolicy::Disabled {
@@ -186,6 +285,57 @@ impl Sink for CaptureSink {
 
         if self.policy == VadPolicy::Disabled {
             Self::emit(&mut self.samples, &self.on_audio, real);
+            return;
+        }
+
+        // Continuous VAD segmentation path: never blocks on transcription;
+        // sends completed utterances through `utterance_tx` and immediately
+        // stays ready for the next utterance while SmoothedVad buffers pre-roll.
+        if let Some(cont) = self.continuous.as_mut() {
+            match self
+                .vad
+                .detector
+                .push_frame(chunk.samples)
+                .unwrap_or(VadFrame::Noise)
+            {
+                VadFrame::Speech(frame) => {
+                    cont.in_utterance = true;
+                    self.samples.extend_from_slice(frame);
+                }
+                VadFrame::Noise => {
+                    if cont.in_utterance {
+                        cont.in_utterance = false;
+                        let mut seg = std::mem::take(&mut self.samples);
+                        let effective_speech = seg
+                            .len()
+                            .saturating_sub(cont.prefill_samples)
+                            .saturating_sub(cont.hangover_samples);
+                        if effective_speech >= cont.min_speech_samples {
+                            let trim_tail =
+                                cont.hangover_samples.saturating_sub(cont.keep_tail_samples);
+                            let new_len = seg.len().saturating_sub(trim_tail);
+                            seg.truncate(new_len);
+                            let sr = constants::WHISPER_SAMPLE_RATE as usize;
+                            if seg.len() < sr {
+                                seg.resize(sr * 5 / 4, 0.0);
+                            }
+                            log::debug!(
+                                "Continuous VAD cut utterance: {} samples (~{:.2}s, effective speech ~{:.2}s)",
+                                seg.len(),
+                                seg.len() as f32 / sr as f32,
+                                effective_speech as f32 / sr as f32
+                            );
+                            let _ = cont.utterance_tx.send(seg);
+                        } else {
+                            log::debug!(
+                                "Continuous VAD discarded short burst: effective speech {} samples < min {} samples",
+                                effective_speech,
+                                cont.min_speech_samples
+                            );
+                        }
+                    }
+                }
+            }
             return;
         }
 

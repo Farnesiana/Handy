@@ -183,6 +183,9 @@ pub enum ShortcutActivation {
     /// (`hold_threshold_ms`).
     #[default]
     HoldOrToggle,
+    /// Tap to start Continuous VAD listening (auto-segments utterances on pauses),
+    /// tap again to stop and close the microphone.
+    ContinuousVad,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
@@ -553,6 +556,16 @@ pub struct AppSettings {
     pub extra_recording_buffer_ms: u64,
     #[serde(default = "default_vad_enabled")]
     pub vad_enabled: bool,
+    /// Continuous VAD mode: press hotkey once to start listening and
+    /// automatically segment & transcribe utterances on pauses, press again to stop.
+    #[serde(default)]
+    pub continuous_vad_enabled: bool,
+    /// Silence duration (ms) before cutting an utterance in Continuous VAD mode (500..=3000).
+    #[serde(default = "default_continuous_vad_silence_timeout_ms")]
+    pub continuous_vad_silence_timeout_ms: u64,
+    /// Minimum voiced duration (ms) required for an utterance in Continuous VAD mode.
+    #[serde(default = "default_continuous_vad_min_speech_ms")]
+    pub continuous_vad_min_speech_ms: u64,
     /// Experimental detector implementation. Silero remains the stable default.
     #[serde(default)]
     pub vad_backend: VadBackend,
@@ -637,6 +650,14 @@ fn default_overlay_style() -> OverlayStyle {
 
 fn default_vad_enabled() -> bool {
     true
+}
+
+fn default_continuous_vad_silence_timeout_ms() -> u64 {
+    1500
+}
+
+fn default_continuous_vad_min_speech_ms() -> u64 {
+    300
 }
 
 fn default_long_form_chunking() -> bool {
@@ -1071,6 +1092,9 @@ pub fn get_default_settings() -> AppSettings {
         transcribe_gpu_device: default_transcribe_gpu_device(),
         extra_recording_buffer_ms: 0,
         vad_enabled: default_vad_enabled(),
+        continuous_vad_enabled: false,
+        continuous_vad_silence_timeout_ms: default_continuous_vad_silence_timeout_ms(),
+        continuous_vad_min_speech_ms: default_continuous_vad_min_speech_ms(),
         vad_backend: VadBackend::default(),
         long_form_chunking: default_long_form_chunking(),
         language_detection: LanguageDetectionMode::default(),

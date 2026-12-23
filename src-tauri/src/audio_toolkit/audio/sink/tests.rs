@@ -176,3 +176,80 @@ fn finish_returns_the_detector_for_the_next_recording() {
     assert_eq!(captured.vad.frame_samples(), FRAME);
     assert_eq!(captured.vad.hangover_for(VadPolicy::Streaming), 20);
 }
+
+#[test]
+fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
+    use crate::audio_toolkit::vad::{
+        frames_for_duration_ms, SmoothedVad, VAD_ONSET_MS, VAD_PREFILL_MS,
+    };
+
+    const SILERO_FRAME: usize = 512; // 32 ms at 16 kHz
+    let inner = ScriptedVad {
+        frame_samples: SILERO_FRAME,
+        ..Default::default()
+    };
+    let smoothed = SmoothedVad::new(
+        Box::new(inner),
+        frames_for_duration_ms(VAD_PREFILL_MS, SILERO_FRAME),
+        frames_for_duration_ms(1200, SILERO_FRAME),
+        frames_for_duration_ms(VAD_ONSET_MS, SILERO_FRAME),
+    );
+    let capture_vad = CaptureVad::new(Box::new(smoothed), 15, 52);
+
+    let (ready_tx, _ready_rx) = mpsc::channel();
+    let (utt_tx, utt_rx) = mpsc::channel();
+    let mut sink = CaptureSink::new_continuous(
+        capture_vad,
+        1200,
+        400,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+        ready_tx,
+        utt_tx,
+    );
+
+    let silence = [0.0_f32; SILERO_FRAME];
+    let speech1 = [0.5_f32; SILERO_FRAME];
+    let speech2 = [0.8_f32; SILERO_FRAME];
+
+    // 1. Pure silence (2s) -> no utterances
+    for _ in 0..64 {
+        sink.process_chunk(chunk(&silence, SILERO_FRAME));
+    }
+    assert!(utt_rx.try_recv().is_err());
+
+    // 2. Short noise burst (~160 ms = 5 frames < 400 ms min_speech) + 1.5s silence -> filtered out
+    for _ in 0..5 {
+        sink.process_chunk(chunk(&speech1, SILERO_FRAME));
+    }
+    for _ in 0..48 {
+        sink.process_chunk(chunk(&silence, SILERO_FRAME));
+    }
+    assert!(utt_rx.try_recv().is_err());
+
+    // 3. Utterance 1 (~800 ms = 25 frames) + 1.5s pause (48 frames > 1.2s threshold)
+    for _ in 0..25 {
+        sink.process_chunk(chunk(&speech1, SILERO_FRAME));
+    }
+    for _ in 0..48 {
+        sink.process_chunk(chunk(&silence, SILERO_FRAME));
+    }
+
+    // 4. Utterance 2 (~800 ms = 25 frames) + 1.5s pause (48 frames > 1.2s threshold)
+    for _ in 0..25 {
+        sink.process_chunk(chunk(&speech2, SILERO_FRAME));
+    }
+    for _ in 0..48 {
+        sink.process_chunk(chunk(&silence, SILERO_FRAME));
+    }
+
+    let first = utt_rx.try_recv().expect("first utterance should be emitted");
+    let second = utt_rx
+        .try_recv()
+        .expect("second utterance should be emitted");
+    assert!(utt_rx.try_recv().is_err(), "no extra utterances");
+    assert!(first.iter().any(|&s| (s - 0.5).abs() < 1e-6));
+    assert!(second.iter().any(|&s| (s - 0.8).abs() < 1e-6));
+
+    let _ = sink.finish();
+}

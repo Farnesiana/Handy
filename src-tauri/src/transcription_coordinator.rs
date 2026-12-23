@@ -130,11 +130,11 @@ fn classify_busy_input(
 ) -> BusyAction {
     use ShortcutActivation::*;
     match (mode, is_pressed, remembered) {
-        // Toggle: presses alternate remember/forget to preserve parity.
-        (Toggle, true, Some(_)) => BusyAction::Forget,
-        (Toggle, true, None) => BusyAction::Remember,
-        // Toggle mode ignores releases.
-        (Toggle, false, _) => BusyAction::Ignore,
+        // Toggle / ContinuousVad: presses alternate remember/forget to preserve parity.
+        (Toggle | ContinuousVad, true, Some(_)) => BusyAction::Forget,
+        (Toggle | ContinuousVad, true, None) => BusyAction::Remember,
+        // Toggle / ContinuousVad mode ignores releases.
+        (Toggle | ContinuousVad, false, _) => BusyAction::Ignore,
         // Hold modes: a press while busy means the user is holding the key —
         // start as soon as the pipeline drains. A press on a queued tap stops
         // it (parity); a press while the key is already down is a repeat.
@@ -183,8 +183,10 @@ impl InputEvent {
     fn effective_hold_threshold(&self) -> Duration {
         match self.mode {
             ShortcutActivation::HoldOrToggle => self.hold_threshold,
-            // Every release stops; toggle never defers releases at all.
-            ShortcutActivation::PushToTalk | ShortcutActivation::Toggle => Duration::ZERO,
+            // Every release stops; toggle / continuous_vad never defers releases at all.
+            ShortcutActivation::PushToTalk
+            | ShortcutActivation::Toggle
+            | ShortcutActivation::ContinuousVad => Duration::ZERO,
         }
     }
 }
@@ -299,7 +301,11 @@ impl CoordinatorState {
             Stage::Processing => self.pending_press.as_ref().map(|p| p.binding_id.as_str()),
             Stage::Idle => None,
         };
-        let hold_to_talk = input.mode != ShortcutActivation::Toggle && !self.is_locked();
+        let is_toggle_like = matches!(
+            input.mode,
+            ShortcutActivation::Toggle | ShortcutActivation::ContinuousVad
+        );
+        let hold_to_talk = !is_toggle_like && !self.is_locked();
 
         match classify_ptt_event(
             pending_release_binding,
@@ -366,7 +372,10 @@ impl CoordinatorState {
                     );
                     self.pending_press = Some(PendingPress {
                         // Toggle never ends on a release: locked from the start.
-                        locked: input.mode == ShortcutActivation::Toggle,
+                        locked: matches!(
+                            input.mode,
+                            ShortcutActivation::Toggle | ShortcutActivation::ContinuousVad
+                        ),
                         binding_id: input.binding_id,
                         hotkey_string: input.hotkey_string,
                         pressed_at: now,
@@ -387,7 +396,10 @@ impl CoordinatorState {
             match &self.stage {
                 Stage::Idle => {
                     // Toggle never ends on a release: locked from the start.
-                    let locked = input.mode == ShortcutActivation::Toggle;
+                    let locked = matches!(
+                        input.mode,
+                        ShortcutActivation::Toggle | ShortcutActivation::ContinuousVad
+                    );
                     return Some(self.begin_recording(
                         input.binding_id,
                         input.hotkey_string,
@@ -400,7 +412,12 @@ impl CoordinatorState {
                     // every press ends it, even if the recording began under a
                     // hold mode (the setting changed mid-recording) — otherwise
                     // nothing but Escape could stop it.
-                    if self.is_locked() || input.mode == ShortcutActivation::Toggle {
+                    if self.is_locked()
+                        || matches!(
+                            input.mode,
+                            ShortcutActivation::Toggle | ShortcutActivation::ContinuousVad
+                        )
+                    {
                         return Some(self.begin_processing(input.binding_id, input.hotkey_string));
                     }
                     // The key is still held (its release will end this

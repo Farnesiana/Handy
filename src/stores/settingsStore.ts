@@ -188,6 +188,12 @@ const settingUpdaters: {
   },
   overlay_style: (value) => commands.changeOverlayStyleSetting(value as string),
   vad_enabled: (value) => commands.changeVadEnabledSetting(value as boolean),
+  continuous_vad_enabled: (value) =>
+    commands.changeContinuousVadEnabledSetting(value as boolean),
+  continuous_vad_silence_timeout_ms: (value) =>
+    commands.changeContinuousVadSilenceTimeoutMsSetting(value as number),
+  continuous_vad_min_speech_ms: (value) =>
+    commands.changeContinuousVadMinSpeechMsSetting(value as number),
   long_form_chunking: (value) =>
     commands.changeLongFormChunkingSetting(value as boolean),
   vad_backend: async (value) => {

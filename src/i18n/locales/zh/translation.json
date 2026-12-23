@@ -10,7 +10,12 @@
     "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止",
     "language": "语言",
     "autoLanguage": "自动",
-    "otherLanguages": "其他语言"
+    "otherLanguages": "其他语言",
+    "shortcutMode": "快捷键行为",
+    "shortcutModeAuto": "自动",
+    "shortcutModeHold": "按住",
+    "shortcutModeToggle": "切换",
+    "shortcutModeContinuousVad": "连续监听"
   },
   "sidebar": {
     "general": "通用",
@@ -382,12 +387,26 @@
         "options": {
           "holdOrToggle": "自动",
           "pushToTalk": "按住",
-          "toggle": "切换"
+          "toggle": "切换",
+          "continuousVad": "连续监听"
         },
         "descriptions": {
           "hold_or_toggle": "按住录音，或轻按切换",
           "push_to_talk": "按住快捷键期间录音",
-          "toggle": "轻按快捷键开始录音，再次轻按停止"
+          "toggle": "轻按快捷键开始录音，再次轻按停止",
+          "continuous_vad": "轻按开启连续监听，说话停顿后自动切段转录上屏，再次轻按关闭"
+        }
+      },
+      "continuousVad": {
+        "title": "连续监听模式 (Continuous VAD)",
+        "description": "按一下快捷键开启连续监听，说话停顿后自动切段转录并依次上屏；再按一下快捷键关闭。",
+        "silenceTimeout": {
+          "title": "停顿断句阈值",
+          "description": "静音持续超过该时长后自动结束当前句子并送入转录。"
+        },
+        "minSpeech": {
+          "title": "最小有效语音时长",
+          "description": "低于该时长的短促声音（如键盘敲击、咳嗽）将被自动过滤。"
         }
       }
     },
@@ -982,6 +1001,7 @@
     }
   },
   "overlay": {
+    "listening": "监听中...",
     "transcribing": "正在转录...",
     "processing": "处理中...",
     "loadingModel": "正在加载模型..."

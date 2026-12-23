@@ -70,6 +70,7 @@ struct MenuInputs {
     downloaded_models: Vec<(String, String)>,
     locale: String,
     update_checks_enabled: bool,
+    shortcut_activation: settings::ShortcutActivation,
     /// The language submenu, when the selected model has languages to pick.
     language: Option<LanguageMenu>,
 }
@@ -393,6 +394,7 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
             downloaded_models,
             locale: settings.app_language,
             update_checks_enabled: settings.update_checks_enabled,
+            shortcut_activation: settings.shortcut_activation,
             language,
         },
     }
@@ -462,6 +464,66 @@ fn language_menu(
         main: main.iter().map(named).collect(),
         others,
     })
+}
+
+fn non_empty_label<'a>(localized: &'a str, fallback: &'a str) -> &'a str {
+    if localized.is_empty() {
+        fallback
+    } else {
+        localized
+    }
+}
+
+fn shortcut_activation_submenu(
+    app: &AppHandle,
+    strings: &crate::tray_i18n::TrayStrings,
+    active: settings::ShortcutActivation,
+) -> tauri::Result<Submenu<tauri::Wry>> {
+    use settings::ShortcutActivation;
+    let title = non_empty_label(&strings.shortcut_mode, "Shortcut Behavior");
+    let label_auto = non_empty_label(&strings.shortcut_mode_auto, "Auto");
+    let label_hold = non_empty_label(&strings.shortcut_mode_hold, "Hold");
+    let label_toggle = non_empty_label(&strings.shortcut_mode_toggle, "Toggle");
+    let label_continuous = non_empty_label(&strings.shortcut_mode_continuous_vad, "Continuous VAD");
+
+    let active_label = match active {
+        ShortcutActivation::HoldOrToggle => label_auto,
+        ShortcutActivation::PushToTalk => label_hold,
+        ShortcutActivation::Toggle => label_toggle,
+        ShortcutActivation::ContinuousVad => label_continuous,
+    };
+
+    let submenu = Submenu::with_id(
+        app,
+        "shortcut_mode_submenu",
+        format!("{} ({})", title, active_label),
+        true,
+    )?;
+
+    let options = [
+        ("hold_or_toggle", label_auto, ShortcutActivation::HoldOrToggle),
+        ("push_to_talk", label_hold, ShortcutActivation::PushToTalk),
+        ("toggle", label_toggle, ShortcutActivation::Toggle),
+        (
+            "continuous_vad",
+            label_continuous,
+            ShortcutActivation::ContinuousVad,
+        ),
+    ];
+
+    for (id, label, variant) in options {
+        let item = CheckMenuItem::with_id(
+            app,
+            format!("shortcut_mode:{id}"),
+            label,
+            true,
+            active == variant,
+            None::<&str>,
+        )?;
+        submenu.append(&item)?;
+    }
+
+    Ok(submenu)
 }
 
 fn language_submenu(
@@ -735,6 +797,9 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
             None::<&str>,
         )?;
 
+        let shortcut_submenu =
+            shortcut_activation_submenu(app, &strings, inputs.shortcut_activation)?;
+
         let menu = Menu::with_items(
             app,
             &[
@@ -744,6 +809,7 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
                 &separator()?,
                 &model_submenu,
                 &unload_model_i,
+                &shortcut_submenu,
                 &separator()?,
                 &settings_i,
                 &check_updates_i,
@@ -1058,6 +1124,7 @@ mod tests {
             downloaded_models: vec![("small".to_string(), "Small".to_string())],
             locale: "en".to_string(),
             update_checks_enabled: true,
+            shortcut_activation: crate::settings::ShortcutActivation::default(),
             language: None,
         }
     }

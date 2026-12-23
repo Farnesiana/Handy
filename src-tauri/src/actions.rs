@@ -13,7 +13,8 @@ use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENC
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
-    self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
+    self, show_listening_overlay, show_processing_overlay, show_recording_overlay,
+    show_transcribing_overlay,
 };
 use crate::TranscriptionCoordinator;
 use log::{debug, error, warn};
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -108,6 +109,9 @@ const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bumped per recording session, so a late paste from an earlier session
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
+
+/// True while the active recording session is running in Continuous VAD mode.
+static CONTINUOUS_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
@@ -566,6 +570,192 @@ impl ShortcutAction for TranscribeAction {
         let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
 
+        if settings.shortcut_activation == crate::settings::ShortcutActivation::ContinuousVad {
+            let silence_timeout_ms = settings.continuous_vad_silence_timeout_ms.clamp(500, 3000);
+            let min_speech_ms = settings.continuous_vad_min_speech_ms.clamp(100, 2000);
+            let (utterance_tx, utterance_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+
+            show_listening_overlay(app);
+
+            match rm.try_start_continuous_recording(
+                &binding_id,
+                silence_timeout_ms,
+                min_speech_ms,
+                utterance_tx,
+            ) {
+                Ok(readiness) => {
+                    CONTINUOUS_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+                    shortcut::register_cancel_shortcut(app);
+
+                    let generation = readiness.generation();
+                    let app_clone = app.clone();
+                    let rm_clone = Arc::clone(&rm);
+                    std::thread::spawn(move || {
+                        if !readiness.wait() {
+                            return;
+                        }
+                        if !rm_clone.is_recording_readiness_current(generation) {
+                            return;
+                        }
+                        utils::emit_recording_ready(&app_clone);
+                        if rm_clone.is_recording_readiness_current(generation) {
+                            play_feedback_sound_blocking(&app_clone, SoundType::Start);
+                        }
+                        if rm_clone.is_recording_readiness_current(generation) {
+                            rm_clone.apply_mute();
+                        }
+                    });
+
+                    // Dedicated FIFO consumer: processes segmented utterances in
+                    // order without ever blocking audio capture / buffering.
+                    let ah = app.clone();
+                    let rm_worker = Arc::clone(&rm);
+                    let tm_worker = Arc::clone(&tm);
+                    let hm_worker = Arc::clone(&app.state::<Arc<HistoryManager>>());
+                    let post_process = self.post_process;
+                    let cancel_generation = rm.cancel_generation();
+
+                    std::thread::Builder::new()
+                        .name("continuous-vad-worker".into())
+                        .spawn(move || {
+                            let _guard = FinishGuard(ah.clone(), Arc::clone(&tm_worker));
+                            while let Ok(samples) = utterance_rx.recv() {
+                                if rm_worker.was_cancelled_since(cancel_generation) {
+                                    break;
+                                }
+                                if samples.is_empty() {
+                                    continue;
+                                }
+
+                                let utterance_start = Instant::now();
+                                let sample_count = samples.len();
+                                set_tray_state(&ah, TrayIconState::Transcribing);
+                                show_transcribing_overlay(&ah);
+
+                                let file_name = format!(
+                                    "handy-{}.wav",
+                                    chrono::Utc::now().timestamp_millis()
+                                );
+                                let wav_path = hm_worker.recordings_dir().join(&file_name);
+                                let wav_saved =
+                                    crate::audio_toolkit::save_wav_file(&wav_path, &samples)
+                                        .is_ok()
+                                        && crate::audio_toolkit::verify_wav_file(
+                                            &wav_path,
+                                            sample_count,
+                                        )
+                                        .is_ok();
+
+                                let transcription_result =
+                                    tm_worker.transcribe_recording(samples);
+
+                                if rm_worker.was_cancelled_since(cancel_generation) {
+                                    break;
+                                }
+
+                                match transcription_result {
+                                    Ok(Transcription {
+                                        text: transcription,
+                                        language,
+                                    }) => {
+                                        if post_process {
+                                            show_processing_overlay(&ah);
+                                        }
+                                        let processed = tauri::async_runtime::block_on(
+                                            process_transcription_output(
+                                                &ah,
+                                                &transcription,
+                                                post_process,
+                                            ),
+                                        );
+
+                                        if rm_worker.was_cancelled_since(cancel_generation) {
+                                            break;
+                                        }
+
+                                        if wav_saved {
+                                            if let Err(err) = hm_worker.save_entry(
+                                                file_name,
+                                                transcription,
+                                                post_process,
+                                                processed.post_processed_text.clone(),
+                                                processed.post_process_prompt.clone(),
+                                                language,
+                                            ) {
+                                                error!("Failed to save history entry: {}", err);
+                                            }
+                                        }
+
+                                        let final_text = tauri::async_runtime::block_on(
+                                            crate::transcription_hook::apply(
+                                                &ah,
+                                                processed.final_text,
+                                            ),
+                                        );
+
+                                        if !final_text.trim().is_empty() {
+                                            match utils::paste(final_text, ah.clone()) {
+                                                Ok(utils::PasteOutcome::Pasted) => {
+                                                    emit_transcription_complete(
+                                                        &ah,
+                                                        TranscriptionOutcome::Typed,
+                                                        sample_count,
+                                                        utterance_start,
+                                                    );
+                                                }
+                                                Ok(utils::PasteOutcome::Blocked) => {
+                                                    notices::raise_without_overlay(
+                                                        &ah,
+                                                        Notice::new(
+                                                            NoticeCode::PasteBlockedElevated,
+                                                            NoticeSource::Dictation,
+                                                        ),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    error!("Failed to paste transcription: {}", e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        error!("Continuous VAD transcription failed: {}", err);
+                                    }
+                                }
+
+                                if rm_worker.is_recording()
+                                    && CONTINUOUS_SESSION_ACTIVE.load(Ordering::SeqCst)
+                                    && !rm_worker.was_cancelled_since(cancel_generation)
+                                {
+                                    set_tray_state(&ah, TrayIconState::Recording);
+                                    show_listening_overlay(&ah);
+                                }
+                            }
+
+                            CONTINUOUS_SESSION_ACTIVE.store(false, Ordering::SeqCst);
+                            utils::hide_recording_overlay(&ah);
+                            set_tray_state(&ah, TrayIconState::Idle);
+                        })
+                        .map(|_| ())
+                        .unwrap_or_else(|e| {
+                            error!("Failed to start continuous VAD worker thread: {e}");
+                            CONTINUOUS_SESSION_ACTIVE.store(false, Ordering::SeqCst);
+                        });
+                }
+                Err(e) => {
+                    debug!("Failed to start continuous VAD recording: {}", e);
+                    set_tray_state(app, TrayIconState::Idle);
+                    utils::hide_recording_overlay(app);
+                    notices::raise(
+                        app,
+                        Notice::new(recording_notice_code(&e), NoticeSource::Dictation)
+                            .with_detail(format!("{e:#}")),
+                    );
+                }
+            }
+            return;
+        }
+
         let selected_model_info = app
             .state::<Arc<ModelManager>>()
             .get_model_info(&settings.selected_model);
@@ -713,6 +903,19 @@ impl ShortcutAction for TranscribeAction {
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
+
+        // Continuous VAD sessions drain via their dedicated FIFO worker once
+        // the microphone sink stops and drops `utterance_tx`.
+        if CONTINUOUS_SESSION_ACTIVE.swap(false, Ordering::SeqCst) {
+            rm.remove_mute();
+            play_feedback_sound(app, SoundType::Stop);
+            let binding_id = binding_id.to_string();
+            let cancel_generation = rm.cancel_generation();
+            tauri::async_runtime::spawn(async move {
+                let _ = rm.stop_recording(&binding_id, cancel_generation);
+            });
+            return;
+        }
 
         set_tray_state(app, TrayIconState::Transcribing);
         // Stop should give immediate visual feedback. Live streaming can keep

@@ -655,6 +655,11 @@ pub fn show_recording_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "recording");
 }
 
+/// Shows the lightweight continuous-VAD listening overlay
+pub fn show_listening_overlay(app_handle: &AppHandle) {
+    show_overlay_state(app_handle, "listening");
+}
+
 /// Shows the larger streaming overlay that displays live transcription text
 pub fn show_streaming_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "streaming");

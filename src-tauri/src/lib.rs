@@ -360,6 +360,30 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 log::info!("Language switched to {} via tray.", language);
                 tray::rebuild_tray_menu(app);
             }
+            id if id.starts_with("shortcut_mode:") => {
+                let mode_str = id.strip_prefix("shortcut_mode:").unwrap();
+                let activation = match mode_str {
+                    "hold_or_toggle" => settings::ShortcutActivation::HoldOrToggle,
+                    "push_to_talk" => settings::ShortcutActivation::PushToTalk,
+                    "toggle" => settings::ShortcutActivation::Toggle,
+                    "continuous_vad" => settings::ShortcutActivation::ContinuousVad,
+                    _ => return,
+                };
+                if let Err(e) =
+                    shortcut::change_shortcut_activation_setting(app.clone(), activation)
+                {
+                    log::error!("Failed to switch shortcut mode via tray: {}", e);
+                    return;
+                }
+                let _ = app.emit(
+                    "settings-changed",
+                    serde_json::json!({
+                        "setting": "shortcut_activation",
+                        "value": mode_str,
+                    }),
+                );
+                log::info!("Shortcut activation switched to {} via tray.", mode_str);
+            }
             _ => {}
         })
         .build(app_handle)
@@ -739,6 +763,9 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_append_trailing_space_setting,
             shortcut::change_lazy_stream_close_setting,
             shortcut::change_vad_enabled_setting,
+            shortcut::change_continuous_vad_enabled_setting,
+            shortcut::change_continuous_vad_silence_timeout_ms_setting,
+            shortcut::change_continuous_vad_min_speech_ms_setting,
             shortcut::change_long_form_chunking_setting,
             shortcut::change_vad_backend_setting,
             shortcut::change_filler_word_removal_enabled_setting,

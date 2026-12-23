@@ -37,6 +37,13 @@ export const ShortcutActivationSetting: React.FC<ShortcutActivationProps> =
           "settings.general.shortcutActivation.descriptions.toggle",
         ),
       },
+      {
+        value: "continuous_vad",
+        label: t("settings.general.shortcutActivation.options.continuousVad"),
+        description: t(
+          "settings.general.shortcutActivation.descriptions.continuous_vad",
+        ),
+      },
     ];
 
     const selected = (getSetting("shortcut_activation") ||

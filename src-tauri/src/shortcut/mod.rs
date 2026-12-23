@@ -593,7 +593,9 @@ pub fn change_shortcut_activation_setting(
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.shortcut_activation = activation;
+    settings.continuous_vad_enabled = activation == ShortcutActivation::ContinuousVad;
     settings::write_settings(&app, settings);
+    crate::tray::update_tray_menu(&app);
     Ok(())
 }
 
@@ -1412,6 +1414,39 @@ pub fn change_lazy_stream_close_setting(app: AppHandle, enabled: bool) -> Result
 pub fn change_vad_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.vad_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_continuous_vad_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.continuous_vad_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_continuous_vad_silence_timeout_ms_setting(
+    app: AppHandle,
+    ms: u64,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.continuous_vad_silence_timeout_ms = ms.clamp(500, 3000);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_continuous_vad_min_speech_ms_setting(
+    app: AppHandle,
+    ms: u64,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.continuous_vad_min_speech_ms = ms.clamp(100, 2000);
     settings::write_settings(&app, settings);
     Ok(())
 }
