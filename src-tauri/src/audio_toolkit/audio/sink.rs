@@ -95,14 +95,21 @@ pub struct CapturedAudio {
 /// silence.
 const CONTINUOUS_KEEP_TAIL_MS: u64 = 200;
 
+/// Maximum duration (ms) of a single Continuous VAD utterance before force-cutting
+/// so uninterrupted background audio (e.g. music/video) cannot grow RAM unbounded.
+const CONTINUOUS_MAX_UTTERANCE_MS: u64 = 60_000;
+
 struct ContinuousVadState {
     utterance_tx: mpsc::Sender<Vec<f32>>,
     last_activity_ms: Option<Arc<AtomicU64>>,
     prefill_samples: usize,
+    hangover_frames: usize,
     hangover_samples: usize,
     min_speech_samples: usize,
     keep_tail_samples: usize,
+    max_utterance_samples: usize,
     in_utterance: bool,
+    voiced_samples: usize,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -172,7 +179,7 @@ impl CaptureSink {
     /// cutting utterances once silence exceeds `silence_timeout_ms` and
     /// discarding bursts shorter than `min_speech_ms`.
     pub fn new_continuous(
-        mut vad: CaptureVad,
+        vad: CaptureVad,
         silence_timeout_ms: u64,
         min_speech_ms: u64,
         on_levels: LevelCallback,
@@ -181,8 +188,34 @@ impl CaptureSink {
         utterance_tx: mpsc::Sender<Vec<f32>>,
         last_activity_ms: Option<Arc<AtomicU64>>,
     ) -> Self {
+        Self::new_continuous_with_max(
+            vad,
+            silence_timeout_ms,
+            min_speech_ms,
+            CONTINUOUS_MAX_UTTERANCE_MS,
+            on_levels,
+            on_audio,
+            ready,
+            utterance_tx,
+            last_activity_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_continuous_with_max(
+        mut vad: CaptureVad,
+        silence_timeout_ms: u64,
+        min_speech_ms: u64,
+        max_utterance_ms: u64,
+        on_levels: LevelCallback,
+        on_audio: AudioFrameCallback,
+        ready: mpsc::Sender<()>,
+        utterance_tx: mpsc::Sender<Vec<f32>>,
+        last_activity_ms: Option<Arc<AtomicU64>>,
+    ) -> Self {
         let silence_timeout_ms = silence_timeout_ms.clamp(500, 3000);
         let min_speech_ms = min_speech_ms.clamp(100, 2000);
+        let max_utterance_ms = max_utterance_ms.max(1000);
         let policy = VadPolicy::Continuous {
             silence_timeout_ms,
             min_speech_ms,
@@ -198,10 +231,13 @@ impl CaptureSink {
             utterance_tx,
             last_activity_ms,
             prefill_samples: prefill_frames * frame_samples,
+            hangover_frames,
             hangover_samples: hangover_frames * frame_samples,
             min_speech_samples: (min_speech_ms as usize * sample_rate) / 1000,
             keep_tail_samples: (CONTINUOUS_KEEP_TAIL_MS as usize * sample_rate) / 1000,
+            max_utterance_samples: (max_utterance_ms as usize * sample_rate) / 1000,
             in_utterance: false,
+            voiced_samples: 0,
         };
 
         Self {
@@ -236,8 +272,7 @@ impl CaptureSink {
         // worker transcribes the final sentence cleanly.
         if let Some(cont) = self.continuous.take() {
             if cont.in_utterance && !self.samples.is_empty() {
-                let effective_speech = self.samples.len().saturating_sub(cont.prefill_samples);
-                if effective_speech >= cont.min_speech_samples {
+                if cont.voiced_samples >= cont.min_speech_samples {
                     let mut seg = std::mem::take(&mut self.samples);
                     let sr = constants::WHISPER_SAMPLE_RATE as usize;
                     if seg.len() < sr {
@@ -304,6 +339,7 @@ impl Sink for CaptureSink {
         // sends completed utterances through `utterance_tx` and immediately
         // stays ready for the next utterance while SmoothedVad buffers pre-roll.
         if let Some(cont) = self.continuous.as_mut() {
+            let mut force_cut_reset = false;
             match self
                 .vad
                 .detector
@@ -311,21 +347,61 @@ impl Sink for CaptureSink {
                 .unwrap_or(VadFrame::Noise)
             {
                 VadFrame::Speech(frame) => {
+                    let was_in_utterance = cont.in_utterance;
                     cont.in_utterance = true;
-                    if let Some(ts) = &cont.last_activity_ms {
-                        ts.store(current_epoch_ms(), Ordering::Release);
-                    }
+                    let frame_len = frame.len();
                     self.samples.extend_from_slice(frame);
+
+                    // Only count actual voiced frames (not trailing hangover silence).
+                    // SmoothedVad sets `hangover_counter == hangover_frames` on voiced
+                    // frames and decrements it on trailing silence frames.
+                    let is_active_voice = self
+                        .vad
+                        .detector
+                        .tail_report()
+                        .is_none_or(|r| r.hangover_counter == cont.hangover_frames);
+                    if is_active_voice {
+                        let added_voice = if !was_in_utterance {
+                            frame_len.saturating_sub(cont.prefill_samples).max(chunk.samples.len())
+                        } else {
+                            frame_len
+                        };
+                        cont.voiced_samples = cont.voiced_samples.saturating_add(added_voice);
+                        if cont.voiced_samples >= cont.min_speech_samples {
+                            if let Some(ts) = &cont.last_activity_ms {
+                                ts.store(current_epoch_ms(), Ordering::Release);
+                            }
+                        }
+                    }
+
+                    // Safeguard: force-cut if uninterrupted audio exceeds max duration
+                    // (e.g. background music/video keeping VAD active continuously).
+                    if self.samples.len() >= cont.max_utterance_samples {
+                        let mut seg = std::mem::take(&mut self.samples);
+                        let voiced = cont.voiced_samples;
+                        cont.in_utterance = false;
+                        cont.voiced_samples = 0;
+                        force_cut_reset = true;
+                        if voiced >= cont.min_speech_samples {
+                            let sr = constants::WHISPER_SAMPLE_RATE as usize;
+                            if seg.len() < sr {
+                                seg.resize(sr * 5 / 4, 0.0);
+                            }
+                            log::info!(
+                                "Continuous VAD reached max utterance duration ({:.1}s); force-cutting segment",
+                                seg.len() as f32 / sr as f32
+                            );
+                            let _ = cont.utterance_tx.send(seg);
+                        }
+                    }
                 }
                 VadFrame::Noise => {
                     if cont.in_utterance {
                         cont.in_utterance = false;
+                        let voiced = cont.voiced_samples;
+                        cont.voiced_samples = 0;
                         let mut seg = std::mem::take(&mut self.samples);
-                        let effective_speech = seg
-                            .len()
-                            .saturating_sub(cont.prefill_samples)
-                            .saturating_sub(cont.hangover_samples);
-                        if effective_speech >= cont.min_speech_samples {
+                        if voiced >= cont.min_speech_samples {
                             let trim_tail =
                                 cont.hangover_samples.saturating_sub(cont.keep_tail_samples);
                             let new_len = seg.len().saturating_sub(trim_tail);
@@ -335,21 +411,24 @@ impl Sink for CaptureSink {
                                 seg.resize(sr * 5 / 4, 0.0);
                             }
                             log::debug!(
-                                "Continuous VAD cut utterance: {} samples (~{:.2}s, effective speech ~{:.2}s)",
+                                "Continuous VAD cut utterance: {} samples (~{:.2}s, voiced ~{:.2}s)",
                                 seg.len(),
                                 seg.len() as f32 / sr as f32,
-                                effective_speech as f32 / sr as f32
+                                voiced as f32 / sr as f32
                             );
                             let _ = cont.utterance_tx.send(seg);
                         } else {
                             log::debug!(
-                                "Continuous VAD discarded short burst: effective speech {} samples < min {} samples",
-                                effective_speech,
+                                "Continuous VAD discarded short burst: voiced {} samples < min {} samples",
+                                voiced,
                                 cont.min_speech_samples
                             );
                         }
                     }
                 }
+            }
+            if force_cut_reset {
+                self.vad.detector.reset();
             }
             return;
         }

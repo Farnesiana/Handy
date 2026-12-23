@@ -221,7 +221,8 @@ fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
     assert!(utt_rx.try_recv().is_err());
     assert_eq!(last_activity.load(std::sync::atomic::Ordering::Acquire), 0);
 
-    // 2. Short noise burst (~160 ms = 5 frames < 400 ms min_speech) + 1.5s silence -> filtered out
+    // 2. Short noise burst (~160 ms = 5 frames < 400 ms min_speech) + 1.5s silence
+    //    -> filtered out AND must NOT update last_activity (so keystrokes/coughs don't reset 5m idle timer)
     for _ in 0..5 {
         sink.process_chunk(chunk(&speech1, SILERO_FRAME));
     }
@@ -229,6 +230,11 @@ fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
         sink.process_chunk(chunk(&silence, SILERO_FRAME));
     }
     assert!(utt_rx.try_recv().is_err());
+    assert_eq!(
+        last_activity.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "short noise burst must not reset idle activity timestamp"
+    );
 
     // 3. Utterance 1 (~800 ms = 25 frames) + 1.5s pause (48 frames > 1.2s threshold)
     for _ in 0..25 {
@@ -254,6 +260,54 @@ fn continuous_vad_ignores_silence_and_short_noise_and_splits_two_utterances() {
     assert!(utt_rx.try_recv().is_err(), "no extra utterances");
     assert!(first.iter().any(|&s| (s - 0.5).abs() < 1e-6));
     assert!(second.iter().any(|&s| (s - 0.8).abs() < 1e-6));
+
+    let _ = sink.finish();
+}
+
+#[test]
+fn continuous_vad_force_cuts_when_max_utterance_duration_exceeded() {
+    use crate::audio_toolkit::vad::{
+        frames_for_duration_ms, SmoothedVad, VAD_ONSET_MS, VAD_PREFILL_MS,
+    };
+
+    const SILERO_FRAME: usize = 512; // 32 ms at 16 kHz
+    let inner = ScriptedVad {
+        frame_samples: SILERO_FRAME,
+        ..Default::default()
+    };
+    let smoothed = SmoothedVad::new(
+        Box::new(inner),
+        frames_for_duration_ms(VAD_PREFILL_MS, SILERO_FRAME),
+        frames_for_duration_ms(1500, SILERO_FRAME),
+        frames_for_duration_ms(VAD_ONSET_MS, SILERO_FRAME),
+    );
+    let capture_vad = CaptureVad::new(Box::new(smoothed), 15, 52);
+
+    let (ready_tx, _ready_rx) = mpsc::channel();
+    let (utt_tx, utt_rx) = mpsc::channel();
+    // Use a 2-second cap in the test to verify force-cut behavior quickly
+    let mut sink = CaptureSink::new_continuous_with_max(
+        capture_vad,
+        1500,
+        300,
+        2000,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+        ready_tx,
+        utt_tx,
+        None,
+    );
+
+    let speech = [0.6_f32; SILERO_FRAME];
+    // Feed 3 seconds of uninterrupted speech (96 frames, no silence pause at all)
+    for _ in 0..96 {
+        sink.process_chunk(chunk(&speech, SILERO_FRAME));
+    }
+
+    let cut = utt_rx
+        .try_recv()
+        .expect("uninterrupted speech exceeding max duration should force-cut");
+    assert!(cut.len() >= 16_000 * 2);
 
     let _ = sink.finish();
 }

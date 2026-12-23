@@ -484,7 +484,7 @@ fn shortcut_activation_submenu(
     let label_auto = non_empty_label(&strings.shortcut_mode_auto, "Auto");
     let label_hold = non_empty_label(&strings.shortcut_mode_hold, "Hold");
     let label_toggle = non_empty_label(&strings.shortcut_mode_toggle, "Toggle");
-    let label_continuous = non_empty_label(&strings.shortcut_mode_continuous_vad, "Continuous VAD");
+    let label_continuous = non_empty_label(&strings.shortcut_mode_continuous_vad, "Listen");
 
     let active_label = match active {
         ShortcutActivation::HoldOrToggle => label_auto,

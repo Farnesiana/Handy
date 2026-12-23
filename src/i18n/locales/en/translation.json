@@ -15,7 +15,7 @@
     "shortcutModeAuto": "Auto",
     "shortcutModeHold": "Hold",
     "shortcutModeToggle": "Toggle",
-    "shortcutModeContinuousVad": "Continuous VAD"
+    "shortcutModeContinuousVad": "Listen"
   },
   "sidebar": {
     "general": "General",
@@ -388,13 +388,13 @@
           "holdOrToggle": "Auto",
           "pushToTalk": "Hold",
           "toggle": "Toggle",
-          "continuousVad": "Continuous VAD"
+          "continuousVad": "Listen"
         },
         "descriptions": {
           "hold_or_toggle": "Hold to record or tap to toggle",
           "push_to_talk": "Records while you hold the shortcut",
           "toggle": "Tap the shortcut to start recording, tap again to stop",
-          "continuous_vad": "Tap to listen, auto-transcribe on pauses"
+          "continuous_vad": "Tap to start, auto-transcribe on pause, tap to stop"
         }
       },
       "continuousVad": {
